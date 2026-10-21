@@ -97,6 +97,25 @@ module chip_core #(
 
     assign bidir_out = count ^ {24'd0, sram_0_out, sram_1_out};
 
+    logic o_b;
+    logic o_v;
+    logic [1999:0] o_d;
+    logic o_a;
+
+    l6_spi_slave i_spi_slave (
+        .i_clk        (clk),
+        .i_rst      (rst_n),
+    
+        .i_sclk   (1'b1),
+        .i_cs_n   (1'b1),
+        .i_mosi   (1'b1),
+
+        .o_busy   (o_b),
+        .o_valid   (o_v),
+        .o_data   (o_d),
+        .o_abort   (o_a)
+    );
+
 endmodule
 
 `default_nettype wire
