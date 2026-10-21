@@ -46,20 +46,46 @@ module chip_core #(
     assign bidir_pu = '0;
     assign bidir_pd = '0;
     
+    // SPI slave receiving the L6 message (prd-mpe/prd.pdf, table 1-1):
+    //   input_PAD[0]  in_clk     SCLK
+    //   input_PAD[1]  in_enable  1 = enabled, so CS_N = ~in_enable
+    //   input_PAD[2]  in_data    MOSI
+    // and its outputs on the bidir pads:
+    //   bidir_PAD[0]  o_busy
+    //   bidir_PAD[1]  o_valid
+    //   bidir_PAD[2]  o_abort
+    //   bidir_PAD[NUM_BIDIR_PADS-1:3]  the upper bits of o_data, i.e. the
+    //                 first bits of the frame (o_data is a shift register
+    //                 towards the MSB, so all of it is kept)
+    localparam SPI_WIDTH = 2000;
+    localparam NUM_DATA  = NUM_BIDIR_PADS - 3;
+
+    logic                 spi_busy;
+    logic                 spi_valid;
+    logic [SPI_WIDTH-1:0] spi_data;
+    logic                 spi_abort;
+
     logic _unused;
-    assign _unused = &bidir_in;
+    assign _unused = &{bidir_in, input_in[NUM_INPUT_PADS-1:3], spi_data[SPI_WIDTH-NUM_DATA-1:0]};
 
-    logic [NUM_BIDIR_PADS-1:0] count;
+    l6_spi_slave #(
+        .WIDTH (SPI_WIDTH)
+    ) i_spi_slave (
+        .i_clk   (clk),
+        .i_rst   (rst_n),     // active low
 
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-            count <= '0;
-        end else begin
-            if (&input_in) begin
-                count <= count + 1;
-            end
-        end
-    end
+        .i_sclk  (input_in[0]),
+        .i_cs_n  (~input_in[1]),
+        .i_mosi  (input_in[2]),
+
+        .o_busy  (spi_busy),
+        .o_valid (spi_valid),
+        .o_data  (spi_data),
+        .o_abort (spi_abort)
+    );
+
+    logic [NUM_BIDIR_PADS-1:0] spi_out;
+    assign spi_out = {spi_data[SPI_WIDTH-1 -: NUM_DATA], spi_abort, spi_valid, spi_busy};
 
     logic [7:0] sram_0_out;
 
@@ -95,26 +121,7 @@ module chip_core #(
         .Q    (sram_1_out)
     );
 
-    assign bidir_out = count ^ {24'd0, sram_0_out, sram_1_out};
-
-    logic o_b;
-    logic o_v;
-    logic [1999:0] o_d;
-    logic o_a;
-
-    l6_spi_slave i_spi_slave (
-        .i_clk        (clk),
-        .i_rst      (rst_n),
-    
-        .i_sclk   (1'b1),
-        .i_cs_n   (1'b1),
-        .i_mosi   (1'b1),
-
-        .o_busy   (o_b),
-        .o_valid   (o_v),
-        .o_data   (o_d),
-        .o_abort   (o_a)
-    );
+    assign bidir_out = spi_out ^ {24'd0, sram_0_out, sram_1_out};
 
 endmodule
 
