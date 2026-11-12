@@ -30,13 +30,23 @@ meta:
 
 DESIGN_NAME: chip_top
 VERILOG_FILES:
+- dir::../src/gf256.sv
+- dir::../src/m03_.sv
+- dir::../src/rs_syndrome.sv
+- dir::../src/rs_bm.sv
+- dir::../src/rs_chien.sv
+- dir::../src/rs_decoder.sv
+- dir::../src/m01_.sv
+- dir::../src/m02_.sv
 - dir::../src/chip_top.sv
 - dir::../src/chip_core.sv
-- dir::../src/spi_slave.sv
 
 # Enable plugin for better SystemVerilog support
-# USE_SLANG: True
-# SLANG_ARGUMENTS: ['--keep-hierarchy']
+# The Veryl generated sources (packages, compound assignments) need slang.
+# --single-unit: chip_core uses the macros defined in chip_top.
+USE_SLANG: True
+SLANG_ARGUMENTS: ['--single-unit']
+# SLANG_ARGUMENTS: ['--single-unit', '--keep-hierarchy']
 
 # Slightly smaller file sizes
 PRIMARY_GDSII_STREAMOUT_TOOL: klayout

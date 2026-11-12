@@ -22,7 +22,7 @@
 ///   CPHA = 1: MOSI is sampled on the trailing edges.
 /// Hence MOSI is sampled on the rising edge when CPOL == CPHA (modes 0 and 3)
 /// and on the falling edge otherwise (modes 1 and 2).
-module l6_spi_slave #(
+module l6_m01 #(
     parameter int unsigned WIDTH = 2000, // bits per frame, >= 2
     parameter bit          CPOL  = 1'b0,
     parameter bit          CPHA  = 1'b0
@@ -89,4 +89,4 @@ module l6_spi_slave #(
     always_comb o_data  = rx;
     always_comb o_abort = abort;
 endmodule
-//# sourceMappingURL=spi_slave.sv.map
+//# sourceMappingURL=m01_.sv.map
