@@ -38,6 +38,7 @@ VERILOG_FILES:
 - dir::../src/rs_decoder.sv
 - dir::../src/m01_.sv
 - dir::../src/m02_.sv
+- dir::../src/m07_.sv
 - dir::../src/chip_top.sv
 - dir::../src/chip_core.sv
 

@@ -5,24 +5,46 @@
 
 // QZSS L6 / CLAS receiver chain:
 //
-//   SPI (m01, byte frames) -> bit pacer -> L6 Frame Processor (m02)
-//                                       -> CLAS/CSSR Decoder (m03) -> pads
+//   input SPI (m01) -> bit pacer -> L6 Frame Processor (m02)
+//                   -> CLAS/CSSR Decoder (m03) -> Output Formatter 2.3 (m07)
+//                                                 -> output SPI (in m07)
 //
-// The L6 messages are sent to the chip over SPI (mode 0, MSB first) as a
-// plain bit stream; CS_N may stay low over any number of bytes and messages.
-// m01 collects the bits into bytes, and the bit pacer hands them to m02 one
-// bit at a time, one bit every PACE clocks at most, as m02 requires. One byte
-// is buffered while the previous one is being sent, so the SPI stream must
-// not be faster on average than one bit per PACE clocks (1 Mbit/s at 25 MHz
-// with PACE = 25); a byte that arrives while the buffer is still full is
-// dropped and reported on o_drop. The real L6 rate is 2 kbit/s.
+// SPI: one bus, two chip selects, mode 0, MSB first, 64-bit frames
+// (prd-mpe/02/02.08.md, see m01): a 32-bit command {RW (1 = read),
+// reserved [62:58], word address [57:32]} then 32 bits of data, under one
+// assertion of the chip select. MISO sends 0 during the command, then the
+// word read (read) or 0 (write). SCLK, MOSI and MISO are shared; the two
+// slaves must not be selected at the same time. f_sclk <= f_clk / 8
+// (3.125 MHz at 25 MHz) for reads, see m01.
+//
+//   Input SPI, selected by in_enable = 1 (2.1):
+//     0x000 L6_DATA    W  32 bits of the L6 bit stream, first bit at [31]
+//     0x004 IN_STATUS  R  [0] word buffer full (an L6_DATA write now is
+//                         dropped), [1] bit pacer busy, [2] m02 locked,
+//                         [3] m03 synced, [31:16] L6_DATA words taken
+//     0x008 IN_ERRORS  R  [7:0] L6_DATA words dropped, [15:8] frames cut
+//                         by the chip select, [23:16] data parts lost
+//                         (m03 not ready); saturating, a write clears them
+//     other addresses read 0, writes to them are ignored
+//
+//   Output SPI, selected by CS_N = 0 (2.8): the ST1 registers of m07 at
+//   0xC000 .. 0xC7FF (2 KiB, see m07), read only; other addresses read 0.
+//
+// The L6 messages are written as a plain bit stream, 32 bits per frame;
+// messages need not start on a word. The bit pacer hands the bits to m02 one
+// every PACE clocks, as m02 requires, so a word takes 32 * PACE clocks
+// (32 us at 25 MHz with PACE = 25, 1 Mbit/s). One word is buffered while the
+// previous one is being sent: a master writing faster has to watch
+// IN_STATUS[0], else the word is dropped and counted in IN_ERRORS. The real
+// L6 rate is 2 kbit/s.
 //
 // Pads:
 //
 //   input_in[0]     SCLK
-//   input_in[1]     in_enable, 1 = enabled (CS_N = ~in_enable)
+//   input_in[1]     in_enable, 1 = input SPI selected (pull-down)
 //   input_in[2]     MOSI
 //   input_in[5:3]   sel, what bidir_out[39:8] shows (see below)
+//   input_in[6]     CS_N of the output SPI, 0 = selected (pull-up)
 //
 //   bidir_out[0]    m03 o_rec_valid    one clock, a record
 //   bidir_out[1]    m03 o_hdr_valid    one clock, a message header
@@ -30,10 +52,8 @@
 //   bidir_out[3]    m02 o_valid        one clock, a data part
 //   bidir_out[4]    m02 o_locked
 //   bidir_out[5]    m03 o_synced
-//   bidir_out[6]    SPI busy (CS_N is asserted)
-//   bidir_out[7]    drop, one clock: a partial byte was aborted by CS_N, a
-//                   byte overran the bit pacer, or a data part came while
-//                   m03 was not ready
+//   bidir_out[6]    m07 o_st1_update   one clock, a complete ST1 is readable
+//   bidir_out[7]    MISO, driven only while one of the slaves is selected
 //   bidir_out[39:8] data, by sel:
 //     0  record   {kind[5:0], gnss[3:0], sat[5:0], value[15:0]}
 //     1  record   {sig[3:0], grid[5:0], na, validity[6:0], end_bits[13:0]}
@@ -83,19 +103,36 @@ module chip_core #(
 
     // See here for usage: https://gf180mcu-pdk.readthedocs.io/en/latest/IPs/IO/gf180mcu_fd_io/digital.html
 
-    localparam NUM_USED_INPUTS = 6;
+    localparam NUM_USED_INPUTS = 7;
     localparam PACE            = 25;   // clocks per bit into m02, >= 20
     localparam CNTW            = 20;   // width of the clock counts of m02 / m03
 
-    // No pull-up or pull-down on the used inputs, pull-down on the others
-    assign input_pu = '0;
-    assign input_pd = {{(NUM_INPUT_PADS-NUM_USED_INPUTS){1'b1}}, {NUM_USED_INPUTS{1'b0}}};
+    // m07 keeps 4 GNSS of 96 cells (3 cell-mask words) each, a shrunk ST1
+    // (mom/2026-09-02.md): CLAS sends 3 GNSS, at most 36 cells per GNSS in
+    // assets/2026248A.l6. A larger mask is kept in part, with TRUNC set.
+    localparam M07_NGNSS = 4;
+    localparam M07_NCELL = 96;
 
-    // Set the bidir as output
-    assign bidir_oe = '1;
+    // Input SPI addresses (byte addresses)
+    localparam logic [27:0] A_L6_DATA   = 28'h000;
+    localparam logic [27:0] A_IN_STATUS = 28'h004;
+    localparam logic [27:0] A_IN_ERRORS = 28'h008;
+
+    // Pull-down on in_enable and pull-up on CS_N, so that a pad left open
+    // selects nothing; no pull on the other used inputs, pull-down on the
+    // unused ones.
+    assign input_pu = {{(NUM_INPUT_PADS-NUM_USED_INPUTS){1'b0}}, 7'b100_0000};
+    assign input_pd = {{(NUM_INPUT_PADS-NUM_USED_INPUTS){1'b1}}, 7'b000_0010};
+
+    // All bidir as outputs, MISO (bidir[7]) only while a slave is selected.
+    // Slow slew rate everywhere (mom/2026-11-19.md); the input buffers are
+    // off, nothing is read from the bidir pads.
+    logic miso, miso_oe;
+
+    assign bidir_oe = {{(NUM_BIDIR_PADS-8){1'b1}}, miso_oe, 7'h7f};
     assign bidir_cs = '0;
-    assign bidir_sl = '0;
-    assign bidir_ie = ~bidir_oe;
+    assign bidir_sl = '1;
+    assign bidir_ie = '0;
     assign bidir_pu = '0;
     assign bidir_pd = '0;
 
@@ -114,42 +151,55 @@ module chip_core #(
 
     assign rst_core_n = rst_sync[1];
 
-    // ---- SPI slave (m01) ------------------------------------------------------
+    // ---- input SPI (m01) ------------------------------------------------------
 
-    logic       spi_busy;
-    logic       spi_valid;
-    logic [7:0] spi_data;
-    logic       spi_abort;
+    logic        in_miso, in_miso_oe;
+    logic        in_wr;
+    logic [27:0] in_addr;
+    logic [31:0] in_wdata;
+    logic [31:0] in_rdata;
+    logic        in_abort;
 
     l6_m01 #(
-        .WIDTH (8)
+        .CPOL (1'b0),
+        .CPHA (1'b0)
     ) i_m01 (
-        .i_clk   (clk),
-        .i_rst   (rst_core_n),   // active low
+        .i_clk     (clk),
+        .i_rst     (rst_core_n),   // active low
 
-        .i_sclk  (input_in[0]),
-        .i_cs_n  (~input_in[1]),
-        .i_mosi  (input_in[2]),
+        .i_sclk    (input_in[0]),
+        .i_cs_n    (~input_in[1]),
+        .i_mosi    (input_in[2]),
+        .o_miso    (in_miso),
+        .o_miso_oe (in_miso_oe),
 
-        .o_busy  (spi_busy),
-        .o_valid (spi_valid),
-        .o_data  (spi_data),
-        .o_abort (spi_abort)
+        .o_busy    (),
+        .o_rd      (),             // in_rdata follows in_addr on every clock
+        .i_rdata   (in_rdata),
+        .o_wr      (in_wr),
+        .o_addr    (in_addr),
+        .o_wdata   (in_wdata),
+        .o_valid   (),
+        .o_data    (),
+        .o_abort   (in_abort)
     );
 
-    // ---- bit pacer: bytes from m01 to bits for m02 ----------------------------
+    // ---- bit pacer: L6_DATA words to bits for m02 -----------------------------
 
-    logic [7:0]              buf_data;    // byte waiting for the shifter
+    logic [31:0]             buf_data;    // word waiting for the shifter
     logic                    buf_full;
-    logic [7:0]              sh_data;     // byte being sent, next bit at the MSB
-    logic [3:0]              sh_left;     // bits of sh_data still to send
+    logic [31:0]             sh_data;     // word being sent, next bit at the MSB
+    logic [5:0]              sh_left;     // bits of sh_data still to send
     logic [$clog2(PACE)-1:0] pace;        // clocks until the next bit may go
     logic                    l6_bit;
     logic                    l6_valid;
-    logic                    overrun;
+    logic                    l6_write;    // an L6_DATA write
+    logic                    overrun;     // and it is dropped
     logic                    take;        // the shifter takes buf_data
 
-    assign take = pace == 0 && sh_left == 0 && buf_full;
+    assign l6_write = in_wr && in_addr == A_L6_DATA;
+    assign take     = pace == 0 && sh_left == 0 && buf_full;
+    assign overrun  = l6_write && buf_full && !take;
 
     always_ff @(posedge clk or negedge rst_core_n) begin
         if (!rst_core_n) begin
@@ -160,31 +210,25 @@ module chip_core #(
             pace     <= '0;
             l6_bit   <= 1'b0;
             l6_valid <= 1'b0;
-            overrun  <= 1'b0;
         end else begin
             l6_valid <= 1'b0;
-            overrun  <= 1'b0;
 
             if (pace != 0) begin
                 pace <= pace - 1;
             end else if (sh_left != 0) begin
-                l6_bit   <= sh_data[7];
+                l6_bit   <= sh_data[31];
                 l6_valid <= 1'b1;
                 sh_data  <= sh_data << 1;
                 sh_left  <= sh_left - 1;
                 pace     <= PACE - 1;
             end else if (buf_full) begin
                 sh_data  <= buf_data;
-                sh_left  <= 4'd8;
+                sh_left  <= 6'd32;
             end
 
-            if (spi_valid) begin
-                if (buf_full && !take) begin
-                    overrun <= 1'b1;
-                end else begin
-                    buf_data <= spi_data;
-                    buf_full <= 1'b1;
-                end
+            if (l6_write && !overrun) begin
+                buf_data <= in_wdata;
+                buf_full <= 1'b1;
             end else if (take) begin
                 buf_full <= 1'b0;
             end
@@ -306,14 +350,99 @@ module chip_core #(
         .o_end_bits                (end_bits)
     );
 
+    // ---- Output Formatter 2.3 (m07) and the output SPI ------------------------
+
+    logic        out_miso, out_miso_oe;
+    logic        st1_update;
+
+    l6_m07 #(
+        .CNTW  (CNTW),
+        .NGNSS (M07_NGNSS),
+        .NCELL (M07_NCELL),
+        .CPOL  (1'b0),
+        .CPHA  (1'b0)
+    ) i_m07 (
+        .i_clk            (clk),
+        .i_rst            (rst_core_n),
+        .i_hdr_valid      (hdr_valid),
+        .i_hdr_subtype    (hdr_subtype),
+        .i_hdr_epoch      (hdr_epoch),
+        .i_hdr_interval   (hdr_interval),
+        .i_hdr_mmi        (hdr_mmi),
+        .i_hdr_iod        (hdr_iod),
+        .i_hdr_prn        (hdr_prn),
+        .i_hdr_fpid       (hdr_facility_pattern_id),
+        .i_hdr_pattern_id (hdr_pattern_id),
+        .i_hdr_cnt_clk    (hdr_cnt_clk),
+        .i_rec_valid      (rec_valid),
+        .i_rec_kind       (rec_kind),
+        .i_rec_gnss       (rec_gnss),
+        .i_rec_sat        (rec_sat),
+        .i_rec_sig        (rec_sig),
+        .i_rec_value      (rec_value),
+        .i_end_valid      (end_valid),
+        .i_end_status     (end_status),
+        .i_end_bits       (end_bits),
+        .i_sclk           (input_in[0]),
+        .i_cs_n           (input_in[6]),
+        .i_mosi           (input_in[2]),
+        .o_miso           (out_miso),
+        .o_miso_oe        (out_miso_oe),
+        .o_st1_valid      (),         // also in ST1_STATUS
+        .o_st1_busy       (),
+        .o_st1_generation (),
+        .o_st1_update     (st1_update)
+    );
+
+    // Shared MISO; the input SPI wins if both are selected.
+    assign miso    = in_miso_oe ? in_miso : out_miso;
+    assign miso_oe = in_miso_oe | out_miso_oe;
+
+    // ---- input SPI registers --------------------------------------------------
+
+    logic [15:0] words;      // L6_DATA words taken
+    logic [7:0]  err_drop;   // L6_DATA words dropped
+    logic [7:0]  err_abort;  // frames cut by the chip select
+    logic [7:0]  err_lost;   // data parts lost, m03 not ready
+    logic        lost;
+
+    assign lost = fp_valid & ~dec_ready;
+
+    always_ff @(posedge clk or negedge rst_core_n) begin
+        if (!rst_core_n) begin
+            words     <= '0;
+            err_drop  <= '0;
+            err_abort <= '0;
+            err_lost  <= '0;
+            in_rdata  <= '0;
+        end else begin
+            if (l6_write && !overrun) words <= words + 16'd1;
+            if (in_wr && in_addr == A_IN_ERRORS) begin
+                err_drop  <= '0;
+                err_abort <= '0;
+                err_lost  <= '0;
+            end else begin
+                if (overrun  && err_drop  != 8'hff) err_drop  <= err_drop  + 8'd1;
+                if (in_abort && err_abort != 8'hff) err_abort <= err_abort + 8'd1;
+                if (lost     && err_lost  != 8'hff) err_lost  <= err_lost  + 8'd1;
+            end
+
+            // The word at in_addr, one clock later as m01 needs it.
+            case (in_addr)
+                A_IN_STATUS: in_rdata <= {words, 12'd0, dec_synced, fp_locked,
+                                          sh_left != 0, buf_full};
+                A_IN_ERRORS: in_rdata <= {8'd0, err_lost, err_abort, err_drop};
+                default:     in_rdata <= '0;
+            endcase
+        end
+    end
+
     // ---- output pads ----------------------------------------------------------
 
     logic [2:0]  sel;
     logic [31:0] data_out;
-    logic        drop;
 
-    assign sel  = input_in[5:3];
-    assign drop = spi_abort | overrun | (fp_valid & ~dec_ready);
+    assign sel = input_in[5:3];
 
     always_comb begin
         case (sel)
@@ -332,7 +461,7 @@ module chip_core #(
     end
 
     logic [NUM_BIDIR_PADS-1:0] core_out;
-    assign core_out = {data_out, drop, spi_busy, dec_synced, fp_locked,
+    assign core_out = {data_out, miso, st1_update, dec_synced, fp_locked,
                        fp_valid, end_valid, hdr_valid, rec_valid};
 
     // ---- SRAMs (unused for now, kept for the macro placement in librelane) ----

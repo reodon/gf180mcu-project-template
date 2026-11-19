@@ -182,8 +182,10 @@ endpackage
 /// raw value, sign extended for the signed fields; the LSB is that of the
 /// specification, except for STEC_RES):
 ///
-///   ST1   MASK_GNSS per GNSS (value: signal mask, bit s = signal s), then
-///         MASK_SAT per satellite (value: its cells, bit s = signal s)
+///   ST1   MASK_GNSS per GNSS (value: signal mask, bit s = signal s; sig: 1
+///         if a cell mask was sent), then MASK_SAT per satellite of the GNSS
+///         (value: its cells, bit s = signal s; all the signals without a
+///         cell mask)
 ///   ST2   per satellite ORBIT_IODE, ORBIT_RADIAL, ORBIT_ALONG, ORBIT_CROSS
 ///   ST3   per satellite CLOCK_C0
 ///   ST4   per cell CODE_BIAS
@@ -275,7 +277,7 @@ module l6_m03
     output var l6_m03_pkg::kind_t              o_rec_kind               ,
     output var logic                [4-1:0]    o_rec_gnss               ,
     output var logic                [6-1:0]    o_rec_sat                , // satellite ID 1 .. 40, 0 if none
-    output var logic                [4-1:0]    o_rec_sig                , // signal, for the cell records
+    output var logic                [4-1:0]    o_rec_sig                , // signal, for the cell records (ST1: see below)
     output var logic                [6-1:0]    o_rec_grid               , // grid, or byte for SI_DATA
     output var logic                [16-1:0]   o_rec_value              ,
     output var logic                           o_rec_na                 , // data not available
@@ -1073,7 +1075,7 @@ module l6_m03
                                 rec_kind  <= l6_m03_pkg::kind_t_MASK_GNSS;
                                 rec_gnss  <= gnss;
                                 rec_sat   <= '0;
-                                rec_sig   <= '0;
+                                rec_sig   <= {3'b0, val[0]};
                                 rec_grid  <= '0;
                                 rec_value <= sigm;
                                 rec_na    <= 1'b0;
