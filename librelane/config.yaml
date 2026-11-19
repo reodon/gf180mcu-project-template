@@ -32,6 +32,7 @@ DESIGN_NAME: chip_top
 VERILOG_FILES:
 - dir::../src/gf256.sv
 - dir::../src/m03_.sv
+- dir::../src/m04_.sv
 - dir::../src/rs_syndrome.sv
 - dir::../src/rs_bm.sv
 - dir::../src/rs_chien.sv
