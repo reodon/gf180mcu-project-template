@@ -3,10 +3,7 @@ __pycache__/
 gf180mcu/
 gf180_drc.lyrdb
 sim_build/
-final/*
-!final/gds/
-final/gds/*
-!final/gds/chip_top.gds
+final/
 img/
 *.lyrdb
 generated_defines.svh
