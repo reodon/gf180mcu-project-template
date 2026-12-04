@@ -181,7 +181,10 @@ KLAYOUT_DRC_THREADS: 1
 KLAYOUT_DRC_OPTIONS:
   decks: "all,-antenna,-density,-cup" # disable CUP for now
   variant: ref::$PDK
-  workers: max
+  # Each worker can take up to ~5 GB on chip_top; with "max" (16 workers on
+  # a 30 GB machine) the kernel OOM-killed workers and the decks they ran
+  # failed with "Failed to read result: unexpected token at ''".
+  workers: 4
 
 KLAYOUT_DENSITY_OPTIONS:
   decks: "density"
