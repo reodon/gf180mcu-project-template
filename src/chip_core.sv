@@ -43,8 +43,12 @@
 //   input_in[0]     SCLK
 //   input_in[1]     in_enable, 1 = input SPI selected (pull-down)
 //   input_in[2]     MOSI
-//   input_in[5:3]   sel, what bidir_out[39:8] shows (see below)
-//   input_in[6]     CS_N of the output SPI, 0 = selected (pull-up)
+//   input_in[3]     CS_N of the output SPI, 0 = selected (pull-up)
+//   sel[2:0]        what bidir_out[39:8] shows (see below):
+//                   input_in[6:4] on a slot with 7 input pads or more
+//                   (1x1), else bidir_in[42:40] (1x0p5, 0p5x1; pull-down)
+//
+// Bidir pads above those listed here are driven to 0.
 //
 //   bidir_out[0]    m03 o_rec_valid    one clock, a record
 //   bidir_out[1]    m03 o_hdr_valid    one clock, a message header
@@ -103,7 +107,11 @@ module chip_core #(
 
     // See here for usage: https://gf180mcu-pdk.readthedocs.io/en/latest/IPs/IO/gf180mcu_fd_io/digital.html
 
-    localparam NUM_USED_INPUTS = 7;
+    // sel goes on the input pads when there are enough of them, else on
+    // three bidir pads used as inputs.
+    localparam SEL_ON_INPUTS   = NUM_INPUT_PADS >= 7;
+    localparam NUM_USED_INPUTS = SEL_ON_INPUTS ? 7 : 4;
+    localparam NUM_USED_BIDIR  = SEL_ON_INPUTS ? 40 : 43;
     localparam PACE            = 25;   // clocks per bit into m02, >= 20
     localparam CNTW            = 20;   // width of the clock counts of m02 / m03
 
@@ -118,23 +126,37 @@ module chip_core #(
     localparam logic [27:0] A_IN_STATUS = 28'h004;
     localparam logic [27:0] A_IN_ERRORS = 28'h008;
 
+    generate
+        if (NUM_INPUT_PADS < 4 || NUM_BIDIR_PADS < NUM_USED_BIDIR) begin : g_check
+            $error("chip_core needs 4 input pads and 43 bidir pads, or 7 and 40");
+        end
+    endgenerate
+
+    localparam logic [NUM_INPUT_PADS-1:0] USED_INPUTS =
+        (NUM_INPUT_PADS)'((64'd1 << NUM_USED_INPUTS) - 64'd1);
+    // The bidir pads that carry sel, if any.
+    localparam logic [NUM_BIDIR_PADS-1:0] SEL_BIDIR =
+        SEL_ON_INPUTS ? '0 : (NUM_BIDIR_PADS)'(64'h7 << 40);
+    localparam logic [NUM_BIDIR_PADS-1:0] MISO_BIDIR = (NUM_BIDIR_PADS)'(64'h80);
+
     // Pull-down on in_enable and pull-up on CS_N, so that a pad left open
     // selects nothing; no pull on the other used inputs, pull-down on the
     // unused ones.
-    assign input_pu = {{(NUM_INPUT_PADS-NUM_USED_INPUTS){1'b0}}, 7'b100_0000};
-    assign input_pd = {{(NUM_INPUT_PADS-NUM_USED_INPUTS){1'b1}}, 7'b000_0010};
+    assign input_pu = (NUM_INPUT_PADS)'(4'b1000);
+    assign input_pd = ~USED_INPUTS | (NUM_INPUT_PADS)'(4'b0010);
 
-    // All bidir as outputs, MISO (bidir[7]) only while a slave is selected.
-    // Slow slew rate everywhere (mom/2026-11-19.md); the input buffers are
-    // off, nothing is read from the bidir pads.
+    // All bidir as outputs but sel, MISO (bidir[7]) only while a slave is
+    // selected. Slow slew rate everywhere (mom/2026-11-19.md). The input
+    // buffers are on only for sel, with a pull-down so that an open pad
+    // reads 0.
     logic miso, miso_oe;
 
-    assign bidir_oe = {{(NUM_BIDIR_PADS-8){1'b1}}, miso_oe, 7'h7f};
+    assign bidir_oe = ~SEL_BIDIR & ~MISO_BIDIR | (miso_oe ? MISO_BIDIR : '0);
     assign bidir_cs = '0;
     assign bidir_sl = '1;
-    assign bidir_ie = '0;
+    assign bidir_ie = SEL_BIDIR;
     assign bidir_pu = '0;
-    assign bidir_pd = '0;
+    assign bidir_pd = SEL_BIDIR;
 
     // ---- reset: asserted asynchronously, released synchronously -----------
 
@@ -384,7 +406,7 @@ module chip_core #(
         .i_end_status     (end_status),
         .i_end_bits       (end_bits),
         .i_sclk           (input_in[0]),
-        .i_cs_n           (input_in[6]),
+        .i_cs_n           (input_in[3]),
         .i_mosi           (input_in[2]),
         .o_miso           (out_miso),
         .o_miso_oe        (out_miso_oe),
@@ -442,7 +464,13 @@ module chip_core #(
     logic [2:0]  sel;
     logic [31:0] data_out;
 
-    assign sel = input_in[5:3];
+    generate
+        if (SEL_ON_INPUTS) begin : g_sel_inputs
+            assign sel = input_in[6:4];
+        end else begin : g_sel_bidir
+            assign sel = bidir_in[42:40];
+        end
+    endgenerate
 
     always_comb begin
         case (sel)
@@ -461,8 +489,8 @@ module chip_core #(
     end
 
     logic [NUM_BIDIR_PADS-1:0] core_out;
-    assign core_out = {data_out, miso, st1_update, dec_synced, fp_locked,
-                       fp_valid, end_valid, hdr_valid, rec_valid};
+    assign core_out = (NUM_BIDIR_PADS)'({data_out, miso, st1_update, dec_synced, fp_locked,
+                                         fp_valid, end_valid, hdr_valid, rec_valid});
 
     // ---- SRAMs (unused for now, kept for the macro placement in librelane) ----
 
@@ -505,7 +533,7 @@ module chip_core #(
     assign bidir_out = core_out;
 
     logic _unused;
-    assign _unused = &{bidir_in, input_in[NUM_INPUT_PADS-1:NUM_USED_INPUTS], sram_0_out, sram_1_out};
+    assign _unused = &{bidir_in, input_in, sram_0_out, sram_1_out};
 
 endmodule
 

@@ -68,7 +68,7 @@ set_false_path -from [get_ports {
     input_PAD[0]
     input_PAD[1]
     input_PAD[2]
-    input_PAD[6]
+    input_PAD[3]
 }]
 
 # Output load
