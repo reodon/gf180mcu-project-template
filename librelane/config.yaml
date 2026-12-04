@@ -175,7 +175,7 @@ KLAYOUT_PROPERTIES: dir::gf180mcu_render.lyp
 # workers * threads should equal the available
 # hardware threads for a best possible utilization.
 
-KLAYOUT_DRC_THREADS: 16
+KLAYOUT_DRC_THREADS: 32
 
 # "max" equals max hardware threads
 KLAYOUT_DRC_OPTIONS:
