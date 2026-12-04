@@ -59,6 +59,18 @@ set clk_core_input_ports [get_ports {
 set_input_delay -min 0 -clock $clocks $clk_core_input_ports
 set_input_delay -max $input_delay_value -clock $clocks $clk_core_input_ports
 
+# SPI pads (src/chip_core.sv): SCLK, in_enable, MOSI and the CS_N of the
+# output SPI are driven by the SPI master, asynchronous to the clock, and each
+# goes only into the two-flip-flop synchronizers of m01 / m07. Timing them
+# against the clock is meaningless; without this the hold check from MOSI to
+# its synchronizer failed at max_ff_n40C_5v50.
+set_false_path -from [get_ports {
+    input_PAD[0]
+    input_PAD[1]
+    input_PAD[2]
+    input_PAD[6]
+}]
+
 # Output load
 set cap_load [expr $::env(OUTPUT_CAP_LOAD) / 1000.0]
 puts "\[INFO] Setting load to: $cap_load"
